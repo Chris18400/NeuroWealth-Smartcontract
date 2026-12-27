@@ -1,0 +1,46 @@
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './e2e',
+  timeout: 60_000,
+  expect: {
+    timeout: 10_000,
+  },
+  fullyParallel: true,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  workers: process.env.CI ? 1 : undefined,
+  reporter: [
+    ['html', { outputFolder: 'accessibility-reports/html', open: 'never' }],
+    ['json', { outputFile: 'accessibility-reports/playwright-results.json' }],
+    ['list'],
+  ],
+  use: {
+    baseURL: process.env.BASE_URL || 'http://localhost:3000',
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
+  },
+  projects: [
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+    },
+    {
+      // Mobile Chrome project used by the bottom-sheet keyboard-awareness
+      // regression tests (e2e/bottom-sheet-keyboard.spec.ts).
+      name: 'mobile-chrome',
+      use: {
+        ...devices['Pixel 5'],
+        // Touch is already enabled by the Pixel 5 device preset; listed
+        // explicitly here for clarity.
+        hasTouch: true,
+      },
+    },
+  ],
+  webServer: {
+    command: 'npm run dev',
+    url: 'http://localhost:3000',
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
+});

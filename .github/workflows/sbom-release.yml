@@ -1,0 +1,53 @@
+name: Generate SBOM for Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # to upload release assets
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install syft
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin v0.90.0
+
+      - name: Generate Rust SBOM
+        working-directory: ./neurowealth-vault
+        run: syft packages . -o cyclonedx-xml > sbom-rust.xml
+
+      - name: Generate Node SBOM for agent
+        working-directory: ./agent
+        run: syft packages . -o cyclonedx-xml > sbom-agent.xml
+
+      - name: Generate Node SBOM for frontend
+        working-directory: ./frontend
+        run: syft packages . -o cyclonedx-xml > sbom-frontend.xml
+
+      - name: Generate Node SBOM for whatsapp
+        working-directory: ./whatsapp
+        run: syft packages . -o cyclonedx-xml > sbom-whatsapp.xml
+
+      - name: Generate Node SBOM for monitoring
+        working-directory: ./packages/monitoring
+        run: syft packages . -o cyclonedx-xml > sbom-monitoring.xml
+
+      - run: bash scripts/install-cyclonedx.sh
+      - name: Validate XML inventories before publication
+        run: |
+          python3 scripts/validate-sboms.py neurowealth-vault/sbom-rust.xml agent/sbom-agent.xml \
+            frontend/sbom-frontend.xml whatsapp/sbom-whatsapp.xml packages/monitoring/sbom-monitoring.xml
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            neurowealth-vault/sbom-rust.xml
+            agent/sbom-agent.xml
+            frontend/sbom-frontend.xml
+            whatsapp/sbom-whatsapp.xml
+            packages/monitoring/sbom-monitoring.xml

@@ -6,6 +6,30 @@ This document describes the technical architecture of the NeuroWealth Vault cont
 
 The NeuroWealth Vault is a Soroban smart contract that implements a non-custodial yield vault on the Stellar blockchain. Users deposit USDC, and an AI agent automatically deploys those funds across various yield-generating protocols.
 
+## Identifying issued assets
+
+On a given Stellar network, match both `asset_code` and `asset_issuer` on
+Horizon balance lines. A trustline for one issuer cannot receive the other's
+USDC. These synthetic Testnet examples represent two separate deployments.
+
+| Deployment | Classic identifier (code:issuer) | Agent configuration |
+| --- | --- | --- |
+| A | `USDC:GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H` | Set `USDC_ISSUER` to A's G address |
+| B | `USDC:GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXA` | Set `USDC_ISSUER` to B's G address |
+
+`agent/src/apiRouter.ts` reads balances and `agent/src/transactionQueue.ts`
+constructs payments using that issuer and the fixed code `USDC`. Set
+`USDC_ISSUER_ADDRESS` in `agent/src/issuerFreezeMonitor.ts` to the same issuer.
+
+For each deployment, derive its Stellar Asset Contract (SAC) address with
+`new Asset('USDC', issuer).contractId(networkPassphrase)` using the selected
+network's passphrase. Pass that C address as `usdc_token` to the vault's
+`initialize` in `neurowealth-vault/contracts/vault/src/lib.rs` and set
+`NEXT_PUBLIC_USDC_TOKEN_CONTRACT_ID` in the frontend environment
+(`frontend/src/lib/vaultHelpers.ts`). Before requesting a signature, compare
+the derived address with the vault's `get_usdc_token` result and the frontend
+setting. Stop if any differ, even if both assets display as USDC.
+
 ## Storage Layout
 
 ### Instance Storage
@@ -144,6 +168,23 @@ expired and removed).
 refreshes TTL as part of normal writes. Routine user activity keeps share data
 alive without calling `touch_user_ttl`.
 
+### Cap enforcement across deposit paths (Issue #441)
+
+All three deposit entrypoints — `deposit`, `batch_deposit`, and
+`deposit_asset` — enforce the **same global caps** using yield-inclusive
+semantics so no path can bypass vault-wide limits:
+
+| Entrypoint | Global TVL cap (`TvLCap`) | Global user cap (`UserDepositCap`) | Per-asset cap (`AssetConfig.tvl_cap`) |
+|---|---|---|---|
+| `deposit` | `get_total_assets_internal() + amount ≤ TvLCap` | `convert_to_assets(user_shares) + amount ≤ UserDepositCap` | N/A |
+| `batch_deposit` | Same (aggregate valid amount) | Same (per-entry) | N/A |
+| `deposit_asset` | Same | Same | `asset_totals.assets + amount ≤ config.tvl_cap` |
+
+Both global checks use `TotalAssets` (principal + yield) for the TVL cap and
+`convert_to_assets_internal` (current share value including yield) for the
+user deposit cap, ensuring that accrued yield is counted toward the caps in
+every deposit path.
+
 ## DataKey Structure
 
 ```rust
@@ -189,6 +230,22 @@ pub enum DataKey {
 
 The vault uses a share-based accounting model compatible with the ERC-4626 standard. Each depositor receives vault shares proportional to their contribution at the time of deposit. As yield accrues and `TotalAssets` grows relative to `TotalShares`, each share appreciates in value — meaning later redeemers receive more USDC per share than they originally paid.
 
+### Share supply lifecycle
+
+[Initialization](neurowealth-vault/contracts/vault/src/lib.rs#L2420) sets `TotalShares` to zero. The vault updates this counter together with the holder's balance when a transaction succeeds. No role has a standalone mint or burn operation.
+
+| Operation | Authorization and effect on supply |
+| --- | --- |
+| [Deposit](neurowealth-vault/contracts/vault/src/lib.rs#L2494-L2604) | The user authorizes a USDC transfer. The vault credits that user and increases supply by the same number of shares, rounding down at the pre-deposit rate. |
+| [Batch deposit](neurowealth-vault/contracts/vault/src/lib.rs#L2662-L2808) | The agent authorizes and funds the batch. Each credited entry increases its named beneficiary's shares and total supply before the next entry is priced. |
+| [Withdrawal](neurowealth-vault/contracts/vault/src/lib.rs#L2844-L3011) and [emergency withdrawal](neurowealth-vault/contracts/vault/src/lib.rs#L3792-L3896) | The holder authorizes redemption. The vault rounds the shares needed for the available payout up and subtracts them from both balances. Emergency withdrawal requires a pause. |
+| [Withdraw all](neurowealth-vault/contracts/vault/src/lib.rs#L3073-L3175) | The holder redeems eligible shares. Limited liquidity can reduce the burn and leave shares outstanding. |
+| [Migration](neurowealth-vault/contracts/vault/src/lib.rs#L3471-L3514) | The holder authorizes retirement of the migrated shares in the source vault. |
+
+**Fee shares.** Neither deposit path credits a fee recipient. The vault has no fee-share mint. Reporting yield changes the assets backing outstanding shares without increasing supply. [Locking and unlocking](neurowealth-vault/contracts/vault/src/lib.rs#L3586-L3734) change availability only. [Asset-specific deposits and withdrawals](neurowealth-vault/contracts/vault/src/lib.rs#L3209-L3405) use separate share accounting.
+
+**Empty vault example.** Assume the limits allow the amounts and all funds remain liquid. With zero assets and shares, [conversion starts at 1:1](neurowealth-vault/contracts/vault/src/lib.rs#L9887-L9904). Alice deposits 100 USDC (1,000,000,000 raw units) and receives 1,000,000,000 share units. If reported assets rise to 120 USDC, supply stays unchanged. Redeeming 60 USDC burns 500,000,000 units. Redeeming the remaining 60 burns the rest, returning both totals to zero. The next deposit starts at 1:1 again.
+
 ### Share Pricing
 
 ```
@@ -232,11 +289,37 @@ The AI agent calls `update_total_assets(new_total)` to report yield earned in ex
 
 When the agent calls `rebalance(protocol="blend", ...)` the vault:
 
-1. Approves the Blend pool to pull vault USDC (short-lived TTL approval stored in the shared `ApprovalTtl` key).
+1. Approves the Blend pool for no more than the vault's current USDC balance using the shared `ApprovalTtl` maximum lifetime.
 2. Calls `blend_pool.submit_with_allowance()` to supply USDC as a lender.
-3. Records `CurrentProtocol = "blend"`.
+3. Clears any unspent allowance after the supply call and records `CurrentProtocol = "blend"`.
 
 On withdrawal, if the vault's idle balance is insufficient, it calls `blend_pool.submit()` to withdraw the required amount before transferring to the user.
+
+### Approval TTL Management (#57)
+
+Every supply leg issues a Stellar token approval granting the active Blend or
+DEX pool permission to pull only the requested USDC amount. On successful
+supply the allowance is reset to zero, including any part left over after a
+partial fill. A failed Soroban invocation rolls the allowance change back
+atomically.
+
+| Parameter | Value | Notes |
+|-----------|-------|-------|
+| **Default TTL** | **100,000 ledgers** | ≈ 5.7 days at ~5 s/ledger on Stellar mainnet. Written as `DEFAULT_APPROVAL_TTL` in `lib.rs`. |
+| Standard minimum TTL | 1,000 ledgers | `set_approval_ttl` rejects anything below this. |
+| Maximum TTL | 500,000 ledgers | Both TTL setters reject values above this; supply rejects invalid legacy stored values. |
+| Legacy TTL range | 0–500,000 ledgers | `set_blend_approval_ttl` retains zero and short TTL support for compatibility. |
+
+After a pool is replaced, its old allowance is explicitly zeroed before the new
+address is stored. Emergency withdrawals and protocol recalls also clear
+allowances. If a token approval/revocation call fails, the enclosing transaction
+reverts rather than storing a new pool configuration or reporting a successful
+exit.
+
+**Configuration:**  
+- `set_approval_ttl(ttl)` — owner sets TTL (bounds: 1,000–500,000 ledgers). Emits `ApprovalTtlUpdatedEvent`.
+- `get_approval_ttl()` — returns configured TTL or `DEFAULT_APPROVAL_TTL` (100,000) when unset.  
+- The legacy `set_blend_approval_ttl` / `get_blend_approval_ttl` setters write the same `ApprovalTtl` storage key and share the same audit trail; the legacy setter accepts 0–500,000 ledgers.
 
 ### Historical: Phase 1 (1:1 accounting — deprecated)
 
@@ -442,7 +525,7 @@ research and rationale.
 |-----|---------|------|-------------|
 | | `DataKey::DexPool` | Instance | Address | DEX liquidity pool contract address. Absent until `set_dex_pool` is called; any rebalance targeting `"dex"` panics with `DexPoolNotConfigured` while unset. |
 | | `DataKey::CurrentProtocol` | Instance | Symbol | Set to `"dex"` once a supply leg succeeds. Shared with the Blend path — the vault is never deployed to both at once. |
-| | `DataKey::ApprovalTtl` | Instance | u32 | Shared with Blend. Each supply leg approves the DEX pool to spend USDC until `current_ledger + ApprovalTtl`. |
+| | `DataKey::ApprovalTtl` | Instance | u32 | Shared with Blend. Each supply leg approves only the supply amount until `current_ledger + ApprovalTtl`, then clears any unspent allowance. |
 
 `set_dex_pool(owner, pool_address)` is owner-only and probes the candidate
 pool's `balance` entrypoint before storing the address, so a wrong or
@@ -709,6 +792,17 @@ semantics.
 | `get_protocol_breakdown()` | Public | Both, read atomically. |
 | `set_protocol_apy(protocol, apy_bps)` | Agent | Report a venue's APY. |
 | `get_protocol_apy(protocol)` | Public | Last reported APY. |
+
+### Per-user strategy preference is separate from pooled execution
+
+`set_user_strategy(user, strategy)` stores a user's advisory preference in
+persistent storage; it does not allocate that user's assets to a venue.
+`rebalance()` receives one protocol choice for pooled vault funds, while
+`rebalance_multi(blend_bps, dex_bps, min_out)` receives one explicit
+vault-wide split. Neither contract entrypoint reads `UserStrategy`. Integrators
+may read the preference to present intent or make an off-chain recommendation,
+but must not describe it as an enforced or segregated allocation. The current
+per-venue split is reported by `get_allocation()` and live position getters.
 | `get_composite_apy()` | Public | Allocation-weighted APY. |
 
 ### New events
@@ -1662,6 +1756,103 @@ The protocol charges a configurable performance fee on earned yield to fund main
 - **Settlement**: Deducted from harvested yield during auto-compounding cycles and directed to the configured Treasury address
 - **Events**: Emits `PerformanceFeeEvent { treasury, yield_gross, fee_amount, bps }`
 
+### Worked Examples: Verifying Fee Calculations Across Consecutive Updates
+
+To aid contributors in auditing and testing fee computations, the following worked examples illustrate how performance fees are calculated across consecutive valuation updates involving **gain**, **loss**, and **recovery**.
+
+All computations follow the implementation specifications:
+- **USDC Units**: Stored as signed `i128` raw integer base units with 7 decimals (`1 USDC = 10,000,000` raw units).
+- **Fee Rate**: Stored as `u32` basis points (`bps`), where `10,000 bps = 100%` (`1 bps = 0.01%`).
+- **High-Water Mark (HWM)**: Tracked in `i128` raw base units. A performance fee is assessed strictly on net new yield that exceeds the existing HWM.
+- **Rounding / Integer Math**: `fee_amount = (yield_gross * bps) / 10_000` using standard integer floor division.
+
+#### Baseline Configuration
+
+- Configured Performance Fee: `500 bps` (5.00%)
+- Configured Treasury Address: `G_TREASURY_EXAMPLE...`
+- Initial Deposit / Starting Assets: `10,000.0000000 USDC` (`100,000,000,000` raw units)
+- Initial High-Water Mark ($HWM_0$): `100,000,000,000` raw units
+
+---
+
+#### Update 1: Gain (Gross Valuation Increase Above HWM)
+
+External yield generation (e.g., lending on Blend) increases the gross vault asset valuation to `11,000.0000000 USDC` (`110,000,000,000` raw units).
+
+1. **Calculate Gross Yield Above HWM**:
+   $$\text{yield\_gross} = \text{new\_total} - HWM_0 = 110,000,000,000 - 100,000,000,000 = 10,000,000,000 \text{ raw units (1,000 USDC)}$$
+2. **Compute Fee Amount**:
+   $$\text{fee\_amount} = \frac{10,000,000,000 \times 500}{10,000} = 500,000,000 \text{ raw units (50 USDC)}$$
+3. **Net Vault Assets**:
+   $$\text{net\_total} = 110,000,000,000 - 500,000,000 = 109,500,000,000 \text{ raw units (10,950 USDC)}$$
+4. **Update High-Water Mark**:
+   $$HWM_1 = 110,000,000,000 \text{ raw units}$$
+5. **Event Emission**:
+   Emits `PerformanceFeeEvent { treasury: G_TREASURY, yield_gross: 10_000_000_000, fee_amount: 500_000_000, bps: 500 }`.
+
+---
+
+#### Update 2: Loss (Controlled Valuation Decrease Below HWM)
+
+A subsequent market downturn or impermanent loss event lowers the vault's gross assets to `10,450.0000000 USDC` (`104,500,000,000` raw units).
+
+1. **Verify Loss Bounds**:
+   - Authorized via `update_total_assets(new_total, allow_decrease=true, max_decrease_bps)` co-signed by the contract owner.
+   - Decrease: $109,500,000,000 - 104,500,000,000 = 5,000,000,000$ raw units ($4.56\% \le \text{max\_decrease\_bps}$).
+2. **Evaluate Fee Condition**:
+   - New gross total ($104,500,000,000$) is below $HWM_1$ ($110,000,000,000$).
+   - $\text{yield\_gross} = 0$.
+   - $\text{fee\_amount} = 0$.
+3. **Net Vault Assets**:
+   $$\text{net\_total} = 104,500,000,000 \text{ raw units (10,450 USDC)}$$
+4. **High-Water Mark Retention**:
+   $$HWM_2 = HWM_1 = 110,000,000,000 \text{ raw units}$$
+   *(The HWM is never decreased during a loss cycle, ensuring depositors do not pay performance fees twice on the same capital).*
+
+---
+
+#### Update 3: Recovery (Consecutive Cycles: Partial Recovery vs. New High)
+
+##### Cycle 3A: Partial Recovery (Below Existing HWM)
+
+Valuation rebounds from $104,500,000,000$ to `108,000.0000000 USDC` (`108,000,000,000` raw units).
+
+1. **Evaluate Fee Condition**:
+   - Although valuation grew by $3,500,000,000$ raw units ($350$ USDC), current valuation ($108,000,000,000$) remains below $HWM_2$ ($110,000,000,000$).
+   - $\text{yield\_gross} = 0$.
+   - $\text{fee\_amount} = 0$.
+2. **Net Vault Assets**:
+   $$\text{net\_total} = 108,000,000,000 \text{ raw units (10,800 USDC)}$$
+3. **High-Water Mark Retention**:
+   $$HWM_{3A} = 110,000,000,000 \text{ raw units}$$
+   *(No fee is charged during recovery until the previous loss is completely offset).*
+
+##### Cycle 3B: Full Recovery and New Peak (Surpassing HWM)
+
+In the following update, vault performance pushes the gross asset total to `112,500.0000000 USDC` (`112,500,000,000` raw units).
+
+1. **Calculate Gross Yield Above HWM**:
+   $$\text{yield\_gross} = 112,500,000,000 - HWM_{3A} = 112,500,000,000 - 110,000,000,000 = 2,500,000,000 \text{ raw units (250 USDC)}$$
+2. **Compute Fee Amount**:
+   $$\text{fee\_amount} = \frac{2,500,000,000 \times 500}{10,000} = 125,000,000 \text{ raw units (12.5 USDC)}$$
+3. **Net Vault Assets**:
+   $$\text{net\_total} = 112,500,000,000 - 125,000,000 = 112,375,000,000 \text{ raw units (11,237.5 USDC)}$$
+4. **Update High-Water Mark**:
+   $$HWM_{3B} = 112,500,000,000 \text{ raw units}$$
+5. **Event Emission**:
+   Emits `PerformanceFeeEvent { treasury: G_TREASURY, yield_gross: 2_500_000_000, fee_amount: 125_000_000, bps: 500 }`.
+
+#### Summary of Consecutive Updates
+
+| Step | Cycle Description | Gross Assets (USDC) | Gross Assets (Raw Units) | HWM (Raw Units) | Eligible Yield (Raw Units) | Fee Amount (Raw Units) | Net Assets (Raw Units) |
+|---|---|---|---|---|---|---|---|
+| 0 | Initial Baseline | $10,000.0000000$ | $100,000,000,000$ | $100,000,000,000$ | - | - | $100,000,000,000$ |
+| 1 | Gain | $11,000.0000000$ | $110,000,000,000$ | $110,000,000,000$ | $10,000,000,000$ | $500,000,000$ | $109,500,000,000$ |
+| 2 | Loss | $10,450.0000000$ | $104,500,000,000$ | $110,000,000,000$ | $0$ | $0$ | $104,500,000,000$ |
+| 3A | Partial Recovery | $108,000.0000000$ | $108,000,000,000$ | $110,000,000,000$ | $0$ | $0$ | $108,000,000,000$ |
+| 3B | New All-Time High | $112,500.0000000$ | $112,500,000,000$ | $112,500,000,000$ | $2,500,000,000$ | $125,000,000$ | $112,375,000,000$ |
+
+
 ## On-chain rate limiting
 
 The vault applies fixed-window rate limits in the contract rather than relying on
@@ -1742,3 +1933,10 @@ on the rejection path so monitoring can correlate attempted over-limit calls wit
 their category and window. The rejection still returns a contract error; indexers
 should also monitor failed transaction result codes because event visibility for
 reverted transactions depends on the ledger and RPC surface.
+## Monetary units
+
+See [`docs/MONETARY_UNITS.md`](docs/MONETARY_UNITS.md) for the shared
+contract/client glossary covering USDC raw units, share accounting, scaled
+exchange rates, basis points, and decimal-string transport. Financial
+execution must retain integer precision (`i128`/`bigint` or exact decimal
+strings) at every off-chain boundary.

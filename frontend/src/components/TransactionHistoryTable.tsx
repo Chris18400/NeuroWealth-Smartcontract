@@ -1,231 +1,430 @@
 'use client';
 
-/**
- * TransactionHistoryTable
- *
- * Renders a list of transactions as an accessible disclosure table.
- *
- * Keyboard / focus contract
- * ─────────────────────────
- * • Each row's toggle button is the focus anchor for that transaction.
- *   It carries `data-tx-id={tx.id}` so the ref map can survive re-renders
- *   caused by new activity arriving in the list.
- * • When a row is *closed*, focus is returned to the same row's toggle
- *   button via the stable ref, so the user never loses their position.
- * • The toggle button uses aria-expanded / aria-controls to expose the
- *   disclosure state to assistive technology.
- * • The expanded detail panel is a <tr> with role="region" labelled by
- *   the toggle button, keeping the hash visible to screen readers.
- */
-
-import React, { useCallback, useId, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AccountAddress } from './AccountAddress';
+import {
+  createColumnHelper,
+  flexRender,
+  getCoreRowModel,
+  getFilteredRowModel,
+  getPaginationRowModel,
+  getSortedRowModel,
+  useReactTable,
+  type ColumnFiltersState,
+  type SortingState,
+} from '@tanstack/react-table';
 import {
   ArrowDownLeft,
   ArrowUpRight,
-  ChevronDown,
-  ExternalLink,
   RefreshCw,
+  ExternalLink,
+  Download,
+  ChevronLeft,
+  ChevronRight,
+  ArrowUpDown,
+  Copy,
+  Check,
 } from 'lucide-react';
-import { TransactionRecord } from '@/lib/database';
+import { getRecentTransactions, type TransactionRecord } from '@/lib/database';
+
+import { getExplorerUrl } from '@/lib/explorer';
+import { useWalletStore } from '@/lib/walletStore';
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function shortenHash(hash: string): string {
+  if (!hash || hash.length < 10) return hash;
+  return `${hash.slice(0, 6)}…${hash.slice(-4)}`;
+}
+
+function exportToCsv(rows: TransactionRecord[]) {
+  const headers = ['Type', 'Amount', 'Asset', 'Strategy', 'Status', 'Date', 'Tx Hash'];
+  const lines = rows.map((r) =>
+    [r.type, r.amount, r.asset, r.strategy, r.status, r.timestamp, r.txHash].join(',')
+  );
+  const csv = [headers.join(','), ...lines].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `neurowealth-transactions-${new Date().toISOString().split('T')[0]}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ─── Status Badge ──────────────────────────────────────────────────────────────
+
+const STATUS_STYLES: Record<TransactionRecord['status'], string> = {
+  confirmed: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
+  pending: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
+  failed: 'bg-red-500/10 text-red-400 border-red-500/20',
+};
+
+function StatusBadge({ status }: { status: TransactionRecord['status'] }) {
+  return (
+    <span
+      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border capitalize ${STATUS_STYLES[status]}`}
+    >
+      {status}
+    </span>
+  );
+}
+
+// ─── Type Icon ─────────────────────────────────────────────────────────────────
+
+function TypeCell({ type }: { type: TransactionRecord['type'] }) {
+  const map = {
+    deposit: {
+      icon: <ArrowDownLeft size={14} />,
+      bg: 'bg-emerald-500/10 text-emerald-400',
+    },
+    withdrawal: {
+      icon: <ArrowUpRight size={14} />,
+      bg: 'bg-indigo-500/10 text-indigo-400',
+    },
+    rebalance: {
+      icon: <RefreshCw size={14} />,
+      bg: 'bg-amber-500/10 text-amber-400',
+    },
+  } as const;
+
+  const { icon, bg } = map[type];
+  return (
+    <div className="flex items-center gap-2">
+      <span className={`p-1.5 rounded-lg ${bg}`}>{icon}</span>
+      <span className="capitalize font-medium text-slate-200 text-xs">{type}</span>
+    </div>
+  );
+}
+
+// ─── Column definition ─────────────────────────────────────────────────────────
+
+const col = createColumnHelper<TransactionRecord>();
+
+const columns = [
+  col.accessor('type', {
+    header: 'Type',
+    cell: (info) => <TypeCell type={info.getValue()} />,
+    enableSorting: false,
+  }),
+  col.accessor('amount', {
+    header: ({ column }) => (
+      <button
+        className="flex items-center gap-1 hover:text-white transition-colors"
+        onClick={() => column.toggleSorting()}
+      >
+        Amount
+        <ArrowUpDown size={12} />
+      </button>
+    ),
+    cell: (info) => (
+      <span className="font-semibold text-white font-mono text-xs">
+        {info.getValue().toLocaleString()} {info.row.original.asset}
+      </span>
+    ),
+  }),
+  col.accessor('strategy', {
+    header: 'Strategy',
+    cell: (info) => (
+      <span className="text-xs text-slate-300">{info.getValue()}</span>
+    ),
+    enableSorting: false,
+  }),
+  col.accessor('status', {
+    header: 'Status',
+    cell: (info) => <StatusBadge status={info.getValue()} />,
+    enableSorting: false,
+  }),
+  col.accessor('timestamp', {
+    header: ({ column }) => (
+      <button
+        className="flex items-center gap-1 hover:text-white transition-colors"
+        onClick={() => column.toggleSorting()}
+      >
+        Date
+        <ArrowUpDown size={12} />
+      </button>
+    ),
+    cell: (info) => (
+      <span className="text-xs text-slate-400">{info.getValue()}</span>
+    ),
+  }),
+  col.accessor('txHash', {
+    header: 'Explorer',
+    cell: (info) => <HistoryTransactionLink hash={info.getValue()} />,
+    enableSorting: false,
+  }),
+];
+
+// ─── Filter Tabs ───────────────────────────────────────────────────────────────
+
+type FilterValue = 'all' | 'deposit' | 'withdrawal' | 'rebalance';
+
+const FILTERS: { label: string; value: FilterValue }[] = [
+  { label: 'All', value: 'all' },
+  { label: 'Deposits', value: 'deposit' },
+  { label: 'Withdrawals', value: 'withdrawal' },
+  { label: 'Rebalances', value: 'rebalance' },
+];
+
+// ─── Main Component ────────────────────────────────────────────────────────────
 
 interface TransactionHistoryTableProps {
-  transactions: TransactionRecord[];
+  publicKey: string | null;
 }
 
 export const TransactionHistoryTable: React.FC<TransactionHistoryTableProps> = ({
-  transactions,
+  publicKey,
 }) => {
-  const tableId = useId();
+  const [data, setData] = useState<TransactionRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<FilterValue>('all');
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: 'timestamp', desc: true },
+  ]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [copiedValue, setCopiedValue] = useState<string | null>(null);
 
-  // Set of tx.id values whose detail rows are currently expanded.
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const copyValue = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedValue(value);
+      window.setTimeout(() => setCopiedValue(null), 1800);
+    } catch {
+      setCopiedValue(null);
+    }
+  };
 
-  // Stable ref map: tx.id → toggle <button> element.
-  // Using a Map inside a ref avoids re-renders while keeping entries alive
-  // across list updates (entries for rows that scrolled away are cleaned up
-  // by the callback ref when the element unmounts).
-  const toggleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-
-  const setToggleRef = useCallback(
-    (id: string) => (el: HTMLButtonElement | null) => {
-      if (el) {
-        toggleRefs.current.set(id, el);
-      } else {
-        toggleRefs.current.delete(id);
-      }
-    },
-    [],
-  );
-
-  const handleToggle = useCallback(
-    (id: string) => {
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(id)) {
-          next.delete(id);
-          // Return focus to the row's toggle button after state settles.
-          // Using queueMicrotask ensures the DOM has updated before we focus.
-          queueMicrotask(() => {
-            toggleRefs.current.get(id)?.focus();
-          });
-        } else {
-          next.add(id);
-        }
-        return next;
+  // Load transactions whenever wallet connects / changes
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    getRecentTransactions(publicKey ?? undefined)
+      .then((txs) => {
+        if (!cancelled) setData(txs);
+      })
+      .catch(() => {
+        if (!cancelled) setData([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
-    },
-    [],
+    return () => {
+      cancelled = true;
+    };
+  }, [publicKey]);
+
+  // Apply type filter
+  const filteredData = useMemo(
+    () =>
+      activeFilter === 'all' ? data : data.filter((d) => d.type === activeFilter),
+    [data, activeFilter]
   );
 
-  const detailPanelId = (txId: string) => `${tableId}-detail-${txId}`;
-  const toggleBtnId = (txId: string) => `${tableId}-toggle-${txId}`;
+  const table = useReactTable({
+    data: filteredData,
+    columns,
+    state: { sorting, columnFilters },
+    onSortingChange: setSorting,
+    onColumnFiltersChange: setColumnFilters,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    initialState: { pagination: { pageSize: 10 } },
+  });
+
+  // ─── Empty / Loading states ──────────────────────────────────────────────────
+  if (!publicKey) {
+    return (
+      <div className="glass-panel rounded-2xl p-8 flex flex-col items-center justify-center text-center gap-3">
+        <RefreshCw size={32} className="text-slate-700" />
+        <p className="text-slate-400 text-sm">
+          Connect your wallet to view transaction history.
+        </p>
+      </div>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="glass-panel rounded-2xl p-8 flex items-center justify-center gap-3">
+        <RefreshCw size={20} className="text-emerald-400 animate-spin" />
+        <p className="text-slate-400 text-sm">Loading transactions…</p>
+      </div>
+    );
+  }
 
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left border-collapse text-sm">
-        <thead>
-          <tr className="border-b border-slate-800 text-xs font-semibold text-slate-400 uppercase tracking-wider">
-            {/* Extra narrow column for the expand toggle */}
-            <th className="py-3 px-2 w-8" aria-hidden="true" />
-            <th className="py-3 px-4">Type</th>
-            <th className="py-3 px-4">Amount</th>
-            <th className="py-3 px-4">Tx Hash</th>
-            <th className="py-3 px-4">Date / Time</th>
-            <th className="py-3 px-4 text-right">Status</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-800/60 font-mono text-xs">
-          {transactions.map((tx) => {
-            const isExpanded = expanded.has(tx.id);
-            return (
-              <React.Fragment key={tx.id}>
-                {/* ── Summary row ───────────────────────────────────────── */}
-                <tr className="hover:bg-slate-900/40 transition-colors">
-                  {/* Toggle button cell */}
-                  <td className="py-3 px-2">
-                    <button
-                      id={toggleBtnId(tx.id)}
-                      ref={setToggleRef(tx.id)}
-                      data-tx-id={tx.id}
-                      aria-expanded={isExpanded}
-                      aria-controls={detailPanelId(tx.id)}
-                      onClick={() => handleToggle(tx.id)}
-                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-                      aria-label={
-                        isExpanded
-                          ? `Collapse details for transaction ${tx.txHash}`
-                          : `Expand details for transaction ${tx.txHash}`
-                      }
-                    >
-                      <ChevronDown
-                        size={14}
-                        className={`transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </td>
+    <div className="glass-panel rounded-2xl p-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="min-w-0">
+          <h3 className="text-lg font-bold text-white tracking-tight">
+            Transaction History
+          </h3>
+          <p className="text-xs text-slate-400">On-chain Soroban vault events</p>
+        </div>
+        <button
+          onClick={() => exportToCsv(filteredData)}
+          className="flex min-h-11 items-center gap-2 px-3 py-1.5 text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 rounded-lg transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+          aria-label="Export transactions to CSV"
+        >
+          <Download size={14} />
+          CSV
+        </button>
+      </div>
 
-                  <td className="py-3 px-4">
-                    <div className="flex items-center gap-2">
-                      {tx.type === 'deposit' && (
-                        <span className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400">
-                          <ArrowDownLeft size={14} aria-hidden="true" />
-                        </span>
-                      )}
-                      {tx.type === 'withdrawal' && (
-                        <span className="p-1.5 rounded-lg bg-indigo-500/10 text-indigo-400">
-                          <ArrowUpRight size={14} aria-hidden="true" />
-                        </span>
-                      )}
-                      {tx.type === 'rebalance' && (
-                        <span className="p-1.5 rounded-lg bg-amber-500/10 text-amber-400">
-                          <RefreshCw size={14} aria-hidden="true" />
-                        </span>
-                      )}
-                      <span className="capitalize font-sans font-medium text-slate-200">
-                        {tx.type}
-                      </span>
-                    </div>
-                  </td>
+      {/* Filter Tabs */}
+      <div className="flex flex-wrap gap-2 mb-4">
+        {FILTERS.map(({ label, value }) => (
+          <button
+            key={value}
+            onClick={() => {
+              setActiveFilter(value);
+              table.setPageIndex(0);
+            }}
+            className={`min-h-11 px-3 py-1 rounded-full text-xs font-medium border transition-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+              activeFilter === value
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                : 'bg-slate-800/60 text-slate-400 border-slate-700 hover:text-white'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
-                  <td className="py-3 px-4 font-semibold text-white">
-                    {tx.amount.toLocaleString()} USDC
-                  </td>
-
-                  <td className="py-3 px-4 text-slate-400">
-                    <span className="truncate max-w-[12ch] inline-block align-bottom">
-                      {tx.txHash}
-                    </span>
-                  </td>
-
-                  <td className="py-3 px-4 text-slate-400">{tx.timestamp}</td>
-
-                  <td className="py-3 px-4 text-right">
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                      {tx.status}
-                    </span>
-                  </td>
-                </tr>
-
-                {/* ── Detail row ────────────────────────────────────────── */}
-                {isExpanded && (
+      {/* Table */}
+      {filteredData.length === 0 ? (
+        <div className="text-center py-10 text-slate-400 text-sm">
+          No transactions match the selected filter.
+        </div>
+      ) : (
+        <>
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full text-left border-collapse" role="table">
+              <thead>
+                {table.getHeaderGroups().map((hg) => (
                   <tr
-                    id={detailPanelId(tx.id)}
-                    role="region"
-                    aria-labelledby={toggleBtnId(tx.id)}
+                    key={hg.id}
+                    className="border-b border-slate-800 text-xs font-semibold text-slate-400 uppercase tracking-wider"
                   >
-                    <td />
-                    <td
-                      colSpan={5}
-                      className="pb-4 px-4 pt-1 bg-slate-900/30"
-                    >
-                      <div className="rounded-xl border border-slate-700/50 bg-slate-800/40 p-4 space-y-3 text-xs font-sans">
-                        <h4 className="text-slate-300 font-semibold text-sm mb-1">
-                          Transaction Details
-                        </h4>
-
-                        <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2">
-                          <span className="text-slate-400">Hash</span>
-                          <span
-                            data-testid={`tx-hash-${tx.id}`}
-                            className="text-white font-mono break-all"
-                          >
-                            {tx.txHash}
-                          </span>
-
-                          <span className="text-slate-400">Type</span>
-                          <span className="text-slate-200 capitalize">{tx.type}</span>
-
-                          <span className="text-slate-400">Amount</span>
-                          <span className="text-white font-semibold">
-                            {tx.amount.toLocaleString()} USDC
-                          </span>
-
-                          <span className="text-slate-400">Status</span>
-                          <span className="text-emerald-400 capitalize">{tx.status}</span>
-
-                          <span className="text-slate-400">Timestamp</span>
-                          <span className="text-slate-200">{tx.timestamp}</span>
-                        </div>
-
-                        <a
-                          href={`https://stellar.expert/explorer/testnet/tx/${tx.txHash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 mt-2 text-emerald-400 hover:text-emerald-300 transition-colors"
-                        >
-                          View on Stellar Expert
-                          <ExternalLink size={12} aria-hidden="true" />
-                        </a>
-                      </div>
-                    </td>
+                    {hg.headers.map((header) => (
+                      <th key={header.id} className="py-3 px-4 whitespace-nowrap">
+                        {flexRender(header.column.columnDef.header, header.getContext())}
+                      </th>
+                    ))}
                   </tr>
-                )}
-              </React.Fragment>
-            );
-          })}
-        </tbody>
-      </table>
+                ))}
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {table.getRowModel().rows.map((row) => (
+                  <tr
+                    key={row.id}
+                    className="hover:bg-slate-900/40 transition-colors"
+                  >
+                    {row.getVisibleCells().map((cell) => (
+                      <td key={cell.id} className="py-3 px-4">
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <ul className="md:hidden space-y-3" aria-label="Transactions">
+            {table.getRowModel().rows.map((row) => {
+              const transaction = row.original;
+              const fullHash = transaction.txHash;
+              return (
+                <li key={row.id} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <TypeCell type={transaction.type} />
+                    <StatusBadge status={transaction.status} />
+                  </div>
+                  <p className="mt-3 break-words font-mono text-lg font-semibold text-white">
+                    {transaction.amount.toLocaleString()} {transaction.asset || 'USDC'}
+                  </p>
+                  <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                    <dt className="text-slate-400">Date</dt><dd className="min-w-0 break-words text-slate-200">{transaction.timestamp}</dd>
+                    <dt className="text-slate-400">Strategy</dt><dd className="min-w-0 break-words text-slate-200">{transaction.strategy || 'Not specified'}</dd>
+                    {transaction.address && (
+                      <>
+                        <dt className="text-slate-400">Wallet address</dt>
+                        <dd className="min-w-0 text-slate-200">
+                          <AccountAddress key={transaction.address} address={transaction.address} />
+                        </dd>
+                      </>
+                    )}
+                  </dl>
+                  <div className="mt-3 flex min-w-0 items-center gap-2 border-t border-slate-800 pt-3">
+                    <HistoryTransactionLink hash={fullHash} showFullHash />
+                    <button type="button" onClick={() => void copyValue(fullHash)} className="min-h-11 min-w-11 shrink-0 rounded-lg border border-slate-700 p-3 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400" aria-label={copiedValue === fullHash ? 'Transaction hash copied' : 'Copy transaction hash'}>{copiedValue === fullHash ? <Check size={16} /> : <Copy size={16} />}</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {/* Pagination */}
+          <div className="flex flex-wrap items-center justify-between gap-3 mt-4 pt-4 border-t border-slate-800">
+            <p className="text-xs text-slate-400">
+              Page{' '}
+              <strong className="text-slate-200">
+                {table.getState().pagination.pageIndex + 1}
+              </strong>{' '}
+              of <strong className="text-slate-200">{table.getPageCount()}</strong>
+              {' '}·{' '}
+              {filteredData.length} transaction{filteredData.length !== 1 ? 's' : ''}
+            </p>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => table.previousPage()}
+                disabled={!table.getCanPreviousPage()}
+                className="flex min-h-11 items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+                aria-label="Previous page"
+              >
+                <ChevronLeft size={14} /> Prev
+              </button>
+              <button
+                onClick={() => table.nextPage()}
+                disabled={!table.getCanNextPage()}
+                className="flex min-h-11 items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+                aria-label="Next page"
+              >
+                Next <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };
+
+function HistoryTransactionLink({ hash, showFullHash = false }: { hash: string; showFullHash?: boolean }) {
+  const network = useWalletStore((state) => state.network);
+  const url = getExplorerUrl(hash, network);
+  const label = showFullHash ? hash : shortenHash(hash);
+
+  if (!url) return <span className="min-w-0 break-all font-mono text-xs text-slate-400">{label || '—'}</span>;
+
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      className={showFullHash
+        ? 'min-w-0 flex-1 break-all font-mono text-xs text-emerald-300 underline underline-offset-2'
+        : 'flex items-center gap-1 font-mono text-xs text-slate-400 hover:text-emerald-400 transition-colors'}
+      aria-label={`View transaction ${hash} on Stellar Expert`}
+    >
+      {label}
+      {!showFullHash && <ExternalLink size={12} aria-hidden="true" />}
+    </a>
+  );
+}
