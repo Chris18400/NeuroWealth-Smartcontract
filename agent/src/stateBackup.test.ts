@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AGENT_STATE_VERSION,
+  STATE_BACKUP_ARTIFACT_VERSION,
   AgentState,
   FileStateStore,
   MultiStateStore,
@@ -120,14 +121,38 @@ describe('Agent state backup & restoration (#655)', () => {
     const store = new FileStateStore(tmpFile);
     const manager = new StateBackupManager(store, 'agent:state', () => 1_234);
     const backed = await manager.backup(validState());
+    assert.strictEqual(backed.artifactVersion, STATE_BACKUP_ARTIFACT_VERSION);
     assert.strictEqual(backed.version, AGENT_STATE_VERSION);
     assert.strictEqual(backed.savedAt, 1_234);
     assert.strictEqual(manager.getLastState()?.lastLedger, 42);
 
-    const restored = await manager.restore();
+    const restored = await new StateBackupManager(store).restore();
     assert.ok(restored);
+    assert.strictEqual(restored.artifactVersion, STATE_BACKUP_ARTIFACT_VERSION);
     assert.strictEqual(restored.lastLedger, 42);
     assert.strictEqual(restored.metrics.tvl, 1_000_000);
+  });
+
+  it('restores legacy artifacts containing a supported state schema', async () => {
+    const store = new FileStateStore(tmpFile);
+    const legacy = { ...validState(), version: AGENT_STATE_VERSION, savedAt: 1 };
+    await store.save('agent:state', legacy);
+
+    assert.deepStrictEqual(await new StateBackupManager(store).restore(), legacy);
+  });
+
+  it('rejects unknown artifact versions even when the state schema is supported', async () => {
+    const store = new FileStateStore(tmpFile);
+    await store.save('agent:state', {
+      ...validState(),
+      artifactVersion: STATE_BACKUP_ARTIFACT_VERSION + 1,
+      version: AGENT_STATE_VERSION,
+      savedAt: 1,
+    });
+    const manager = new StateBackupManager(store);
+
+    assert.strictEqual(await manager.restore(), null);
+    assert.strictEqual(manager.getLastState(), null);
   });
 
   it('StateBackupManager.restore rejects incompatible backups instead of corrupting state', async () => {
@@ -136,5 +161,42 @@ describe('Agent state backup & restoration (#655)', () => {
     const manager = new StateBackupManager(store);
     assert.strictEqual(await manager.restore(), null);
     assert.strictEqual(manager.getLastState(), null);
+  });
+
+  it('keeps active state unchanged when an otherwise parseable snapshot omits required values', async () => {
+    let stored: unknown = null;
+    const store = {
+      save: async (_key: string, value: unknown) => { stored = value; },
+      load: async () => stored as AgentState | null,
+    };
+    const manager = new StateBackupManager(store, 'agent:state', () => 200);
+    const active = await manager.backup(validState());
+    stored = { ...active, metrics: { tvl: 8, apy: 0.2 } };
+
+    assert.strictEqual(await manager.restore(), null);
+    assert.deepStrictEqual(manager.getLastState(), active);
+  });
+
+  it('replaces the full active snapshot only after all related values validate', async () => {
+    let stored: unknown = null;
+    const store = {
+      save: async (_key: string, value: unknown) => { stored = value; },
+      load: async () => stored as AgentState | null,
+    };
+    const manager = new StateBackupManager(store, 'agent:state', () => 200);
+    await manager.backup(validState());
+    stored = {
+      artifactVersion: STATE_BACKUP_ARTIFACT_VERSION,
+      version: AGENT_STATE_VERSION,
+      savedAt: 150,
+      lastLedger: 99,
+      lastRebalanceAt: 140,
+      scheduler: { interval: '2h', lastRunAt: 130, consecutiveFailures: 2 },
+      metrics: { tvl: 25, apy: 0.12, allocations: [{ protocol: 'blend', amount: 10 }, { protocol: 'soroswap', amount: 15 }] },
+    } satisfies AgentState;
+
+    const restored = await manager.restore();
+    assert.deepStrictEqual(restored, stored);
+    assert.deepStrictEqual(manager.getLastState(), stored);
   });
 });
